@@ -36,6 +36,30 @@ function getSegmentType(buffer, offset, length) {
 			return type
 }
 
+// Segment parsers identify a segment by reading a fixed number of bytes from its
+// marker, and findPosition() may read a few more. In chunked mode a segment can
+// start so close to the end of the currently read chunk that those bytes are not
+// in memory yet, and reading them throws (e.g. XMP APP1 starting in the last
+// 37 bytes of a 64 KiB chunk). Returns [needed, minimum]: identification should
+// wait until `needed` bytes are available, but at EOF it can proceed with only
+// `minimum` bytes (main XMP needs 4 + 34 header bytes, extended XMP reads byte 77
+// in findPosition()). APP13 is special: IPTC identification scans the whole
+// segment for an 8BIM block, so the whole segment has to be available.
+function getIdentificationLengths(marker2, length) {
+	switch (marker2) {
+		case 0xe0: // JFIF canHandle() reads byte 8
+			return segmentParsers.has('jfif') ? [9, 9] : [4, 4]
+		case 0xe1: // TIFF canHandle() reads up to byte 9, XMP up to byte 77
+			return segmentParsers.has('xmp') ? [78, 38] : [10, 10]
+		case 0xe2: // ICC findPosition() reads bytes 16 and 17
+			return segmentParsers.has('icc') ? [18, 18] : [4, 4]
+		case 0xed: // IPTC canHandle() scans the whole APP13 segment
+			return segmentParsers.has('iptc') ? [length + 2, length + 2] : [4, 4]
+		default:
+			return [4, 4]
+	}
+}
+
 
 // https://en.wikipedia.org/wiki/JPEG_File_Interchange_Format
 // https://sno.phy.queensu.ca/~phil/exiftool/TagNames/JPEG.html
@@ -125,27 +149,68 @@ export class JpegFileParser extends FileParserBase {
 					eof = !await file.readNextChunk(offset)
 				else
 					eof = !await file.readNextChunk(nextChunkOffset)
-				offset = this.findAppSegmentsInRange(offset, file.byteLength)
+				offset = this.findAppSegmentsInRange(offset, file.byteLength, eof)
 				// search for APP segments was cancelled because we reached raw jpeg image data.
 				if (offset === undefined) return
 			}
 		}
 	}
 
-	findAppSegmentsInRange(offset, end) {
+	findAppSegmentsInRange(offset, end, eof = false) {
 		// TLDR: Make space for MARKER and LENGTH.
 		// Don't read right till end. If the last byte is marker, then length is out of bounds and crashes.
 		end -= 2
 		let {file, findAll, wanted, remaining, options} = this
 		let marker2, length, type, Parser, seg, segOpts
+		// In chunked mode only bytes in read ranges are available, even though the
+		// underlying buffer may already be allocated beyond them. Once the whole
+		// file has been read (chunked === false), every byte in the buffer counts,
+		// even if it was read as several ranges.
+		let isAvailable = (off, len) => file.chunked && file.available
+			? file.available(off, len)
+			: off + len <= file.byteLength
+		// More data may still be read, so an incomplete segment header should be
+		// deferred to the next chunk instead of being read out of bounds. At EOF
+		// (or in whole-file mode) there is nothing to wait for.
+		let canReadMore = file.chunked && !file.fullyRead && !eof
 		for (; offset < end; offset++) {
 			if (file.getUint8(offset) !== MARKER_1) continue
 			// Reading uint8 instead of uint16 to prevent re-reading subsequent bytes.
 			marker2 = file.getUint8(offset + 1)
+			if (!isAppMarker(marker2) && !isJpgMarker(marker2)) continue
+			if (!isAvailable(offset, 4)) {
+				// Marker is here but its length bytes are in the next chunk.
+				// Defer the whole segment to the next chunk; at EOF the segment
+				// is truncated and there is nothing more to identify.
+				return offset
+			}
 			if (isAppMarker(marker2)) {
 				// WE FOUND APP-N SEGMENT
 				length = file.getUint16(offset + 2)
+				let [needed, minimum] = getIdentificationLengths(marker2, length)
+				if (!isAvailable(offset, needed)) {
+					if (canReadMore) {
+						// Segment header straddles the chunk boundary. Return its
+						// offset so the caller reads the next chunk and rescans
+						// from here, instead of reading past the available bytes.
+						return offset
+					} else if (!isAvailable(offset, minimum)) {
+						// Truncated segment at EOF: it cannot be identified.
+						// Skip it rather than losing the segments already found.
+						offset += length + 1
+						continue
+					}
+					// At EOF with at least `minimum` bytes (e.g. main XMP segment
+					// shorter than 78 bytes at the end of file): identify it now.
+				}
 				type = getSegmentType(file, offset, length)
+				if (type === 'xmp' && !isAvailable(offset, needed)
+					&& segmentParsers.get(type).headerLength(file, offset, length) > minimum) {
+					// Extended XMP truncated at EOF: findPosition() would read
+					// byte 77, which is not there. Skip the segment.
+					offset += length + 1
+					continue
+				}
 				if (type && wanted.has(type)) {
 					// known and parseable segment found
 					Parser = segmentParsers.get(type)
