@@ -57,7 +57,11 @@ export default class Iptc extends AppSegmentParserBase {
 	}
 
 	static containsIptc8bim(chunk, offset, length) {
-		for (let i = 0; i < length; i++)
+		// The 8BIM head ('8BIM' + resource id) and the name-length byte read in
+		// headerLength() at i + 7 must fit inside the segment. Without this bound
+		// the scan reads past the end of the segment (and possibly past the end
+		// of the available chunk) when no 8BIM block is present.
+		for (let i = 0; i + 8 <= length; i++)
 			if (this.isIptcSegmentHead(chunk, offset + i))
 				return i
 	}
